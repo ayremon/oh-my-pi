@@ -2807,6 +2807,20 @@ mod tests {
 		assert_eq!(count(&["-c", "--include-zero", "--no-include-zero", "hit", "a", "b"]).await, (0, "a:2\n".to_owned()));
 	}
 
+	/// Failure mode: every matching line had its matches counted, though only
+	/// `--count-matches` needs the number. With a pattern that scans ahead from
+	/// each match, one long line took time in the square of its length.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_long_line_with_many_matches_is_searched_once() {
+		let line = "foo baz ab ".repeat(90_000) + "\n";
+		let started = std::time::Instant::now();
+		let (code, out, err) = run(&["-c", "foo.*zzz|baz", "-"], &line).await;
+		let elapsed = started.elapsed();
+		assert_eq!((code, out.as_str()), (0, "1\n"), "{err}");
+		// Wide on purpose: searched once, the line takes well under a second.
+		assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?}");
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn pcre2_supports_lookbehind() {
 		let (code, out, err) = run(&["--pcre2", "(?<=foo)bar", "-"], "foobar\nbar\n").await;
