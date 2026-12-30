@@ -718,15 +718,13 @@ impl<M: Matcher, W: Write> Sink for RgSink<'_, M, W> {
 		self.line_count += 1;
 		let line = mat.bytes();
 		let text = line_text(searcher, self.matcher, line);
-		let matches_on_line = count_matches(self.matcher, text)?;
-		self.match_count += if self.opts.count_matches || self.opts.only_matching {
-			matches_on_line.max(1)
-		} else {
-			1
-		};
-
 		if self.opts.quiet || self.opts.files_with_matches {
 			return Ok(false);
+		}
+		if self.opts.count_matches {
+			// Only then: it searches on from every match, which on a long line
+			// can take as long as the line each time.
+			self.match_count += count_matches(self.matcher, text)?.max(1);
 		}
 		if self.opts.files_without_match || self.opts.count || self.opts.count_matches {
 			return Ok(true);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The embedded shell’s `rg` no longer takes seconds on long lines for patterns such as `a.*b|c`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
