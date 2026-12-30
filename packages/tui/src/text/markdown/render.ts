@@ -847,8 +847,10 @@ function renderTopBlock(r: Renderer, token: Token, contentWidth: number, width: 
 			for (const line of c.hl.push(done.slice(c.text.length))) c.rows.push(...padRows(row(labSpans(line, r.options.theme)), width, paddingX));
 			c.text = done;
 		}
+		// Colouring the line being written takes the whole text: `Highlighter` cannot style a line and then extend it.
+		const live = process.env.LAB_FENCE === "2" ? highlightCode(code, lang, r.options.theme).at(-1)! : code.slice(done.length);
 		r.fence.head = c.rows.length;
-		return [...c.rows, ...padRows(row(code.slice(done.length)), width, paddingX), ...padRows(bar(r.styles.codeBorder("```")), width, paddingX)];
+		return [...c.rows, ...padRows(row(live), width, paddingX), ...padRows(bar(r.styles.codeBorder("```")), width, paddingX)];
 	}
 	const sized = token.type === "heading" ? sizedHeading(r, token as Tokens.Heading, contentWidth) : undefined;
 	if (sized === undefined) return padRows(renderBlock(r, token, contentWidth, r.prose), width, paddingX);
