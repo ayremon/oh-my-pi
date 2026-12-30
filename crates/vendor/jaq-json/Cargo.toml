@@ -27,5 +27,9 @@ ryu = "1.0.20"
 self_cell = "1.2.0"
 xutf.workspace = true
 
+[dev-dependencies]
+# The tests run filters that need its default features.
+jaq-std = "3.0.4"
+
 [lints]
 workspace = true

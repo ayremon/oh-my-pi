@@ -3420,6 +3420,19 @@ Test #7: '.' at line number 27
 			("null", r#"first(foreach 1 as $x (0; (. + $x, error("late")); .))"#, "1\n"),
 			("null", r#"try [error("early"), ("late" | stderr)] catch ."#, "\"early\"\n"),
 			("null", r#"try (. = error("rhs")) catch ."#, "\"rhs\"\n"),
+			// an output that is not the last keeps those after it
+			("null", r#"try [reduce 1 as $i (0; 1,error("late")) | .] catch ."#, "\"late\"\n"),
+			("null", r#"try [foreach 1 as $i (0; 1,error("late")) | .] catch ."#, "\"late\"\n"),
+			("null", r#"try [foreach 1 as $i (0; 1; 1,error("late")) | .] catch ."#, "\"late\"\n"),
+			("null", r#"[foreach (1,2) as $i (0; .+$i) | .]"#, "[1,3]\n"),
+			("null", r#"try [limit(2; 1,error("late")) | .] catch ."#, "\"late\"\n"),
+			("null", r#"[limit(2; 1,2,error("late")) | .]"#, "[1,2]\n"),
+			("null", r#"[skip(1; 1,2,3) | .]"#, "[2,3]\n"),
+			("null", r#"try [skip(1; 1,2,error("late")) | .] catch ."#, "\"late\"\n"),
+			("null", r#"[skip(1; 1,2,3), last(1,2), first(3,4) | .]"#, "[2,3,2,3]\n"),
+			("null", r#"[range(3), range(0;5;2), range(2;0;-1), range(1;1) | .]"#, "[0,1,2,0,2,4,2,1]\n"),
+			("[1,2,3]", r#"(first(.[]), limit(2; .[])) |= .+10"#, "[21,12,3]\n"),
+			("[[1],[2]]", r#"(.[0] // .[1])[0] = 9"#, "[[9],[2]]\n"),
 		] {
 			let (code, out, err) = run_jq(&["-c", filter], input);
 			assert_eq!((code, out.as_str(), err.as_str()), (0, expected, ""), "{filter}");

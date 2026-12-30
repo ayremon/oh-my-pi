@@ -1125,6 +1125,7 @@ impl<'a, D: DataT> NodeT<'a, Item<'a, D>> for RecursePaths<'a, D> {
 fn choose_alt<'a,D: DataT>(probe: INode<'a,D>, choose: impl FnOnce(bool) -> INode<'a,D> + 'a) -> INode<'a,D> {
     struct Choose<'a, D: DataT, F> { probe: Option<INode<'a,D>>, choose: Option<F> }
     impl<'a, D: DataT, F: FnOnce(bool) -> INode<'a,D>> NodeT<'a,Item<'a,D>> for Choose<'a,D,F> {
+            fn last(&self, child_last: bool) -> bool { child_last && self.choose.is_none() }
         fn resume(&mut self, input: Input<Item<'a,D>>) -> Action<'a,Item<'a,D>> {
             match input {
                 Input::Start => self.probe.take().map_or(Action::Continue, Action::Descend),
@@ -1232,6 +1233,14 @@ impl<'a,D:DataT> FoldNode<'a,D> {
 }
 
 impl<'a,D:DataT> NodeT<'a,Item<'a,D>> for FoldNode<'a,D> {
+    fn last(&self, child_last: bool) -> bool {
+        self.branches.is_empty() && match self.mode {
+            FoldMode::AfterFinal => true,
+            FoldMode::Project => child_last && self.xs.ends_at(self.pos),
+            _ => false,
+        }
+    }
+
     fn resume(&mut self, input: Input<Item<'a,D>>) -> Action<'a,Item<'a,D>> {
         self.resume_item(input,false)
     }
@@ -1334,6 +1343,7 @@ fn n_reduce<'a,D:DataT>(xs: INode<'a,D>, init: Value<'a,D>, f: impl Fn(Payload<'
 pub(crate) fn first_then<'a,D:DataT>(child: INode<'a,D>, f: impl FnOnce(Option<Item<'a,D>>) -> INode<'a,D> + 'a) -> INode<'a,D> {
     struct First<'a,D:DataT,F> { child: Option<INode<'a,D>>, f: Option<F> }
     impl<'a,D:DataT,F:FnOnce(Option<Item<'a,D>>) -> INode<'a,D>> NodeT<'a,Item<'a,D>> for First<'a,D,F> {
+        fn last(&self, child_last: bool) -> bool { child_last && self.f.is_none() }
         fn resume(&mut self, input: Input<Item<'a,D>>) -> Action<'a,Item<'a,D>> {
             match input {
                 Input::Start => self.child.take().map_or(Action::Continue, Action::Descend),
@@ -1415,6 +1425,7 @@ fn recurse_update_node<'a,D:DataT>(v: Value<'a,D>, f: Updater<'a,D>) -> INode<'a
 fn update_by_paths_node<'a,D:DataT>(id: Id, cv: Cv<'a,D>, f: Updater<'a,D>) -> INode<'a,D> {
     struct CollectPaths<'a,D:DataT> { child: Option<INode<'a,D>>, paths: Vec<RcList<Value<'a,D>>>, root: Option<Value<'a,D>>, f: Updater<'a,D>, applying: bool }
     impl<'a,D:DataT> NodeT<'a,Item<'a,D>> for CollectPaths<'a,D> {
+        fn last(&self, child_last: bool) -> bool { child_last && self.applying }
         fn resume(&mut self, input: Input<Item<'a,D>>) -> Action<'a,Item<'a,D>> {
             match input {
                 Input::Start if self.root.is_none() && !self.applying => Action::Done,
@@ -1473,6 +1484,15 @@ fn update_fold_step<'a,D:DataT>(xs: Replay<'a,D>, pos: usize, value: Value<'a,D>
     })
 }
 
+// Values in each concrete path are updated in product order.
+fn update_paths<'a,D:DataT>(path: &'a Path<Id>, input: Cv<'a,D>, v: Value<'a,D>, f: Updater<'a,D>) -> INode<'a,D> {
+    let parts = path_parts(&path.0, input, RcList::new());
+    n_map(n_reduce(parts, v, move |x, v| {
+        let Payload::Parts(parts) = x else { unreachable!() };
+        concrete_update(parts.into(), 0, v, f.clone())
+    }), |x| x.map_err(seal))
+}
+
 pub(crate) fn update_node<'a,D:DataT>(id: Id, cv: Cv<'a,D>, f: Updater<'a,D>) -> INode<'a,D> {
     pull::lazy(move || checked_build(cv, |cv| build_update(id, cv, f)))
 }
@@ -1495,17 +1515,12 @@ fn build_update<'a,D:DataT>(id: Id, cv: Cv<'a,D>, f: Updater<'a,D>) -> INode<'a,
                 };
                 return n_map(node, |x| x.map_err(seal));
             }
+            if matches!(cv.0.lut().terms[base.0], Ast::Id) {
+                return update_paths(path, cv.clone(), cv.1, f);
+            }
             let input = cv.clone();
             let diagnostic = cv.clone();
-            let callback = f.wrap(move |v, f| {
-                let f = f.clone();
-                let parts = path_parts(&path.0,input.clone(),RcList::new());
-                // Values in each concrete path are updated in product order.
-                n_map(n_reduce(parts,v,move |x,v| {
-                    let Payload::Parts(parts) = x else { unreachable!() };
-                    concrete_update(parts.into(),0,v,f.clone())
-                }), |x| x.map_err(seal))
-            });
+            let callback = f.wrap(move |v, f| update_paths(path, input.clone(), v, f.clone()));
             n_flat(update_node(*base,cv,callback), move |x| {
                 let Err(Exn(exn::Inner::Err(e))) = x else { return n_item(x) };
                 if e.not_path().is_none() { return n_item(Err(Exn(exn::Inner::Err(e)))) }

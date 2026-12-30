@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the built-in `jq` using gigabytes of memory on small inputs when `reduce` or `foreach` (or a loop such as `until`) updates a nested path like `.counts[$x.name] += 1`, and in `flatten`, `gsub` and `pick`. Loops whose steps contain an update, `reduce` or `foreach` no longer fail with `filter recursion too deep` after about 500,000 steps.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
