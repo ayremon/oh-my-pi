@@ -81,7 +81,7 @@ rayon.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokenizers.workspace = true
-xxhash-rust.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 zstd.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]

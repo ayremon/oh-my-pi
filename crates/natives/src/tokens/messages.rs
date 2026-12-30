@@ -24,12 +24,13 @@
 use std::{
 	cell::{Cell, RefCell},
 	collections::HashMap,
+	hash::{BuildHasher, Hasher, RandomState},
 	mem, slice,
 };
 
 use napi::{Env, Error, JsValue, Result, Status, bindgen_prelude::Unknown, sys};
 use napi_derive::napi;
-use xxhash_rust::xxh64::xxh64;
+use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use super::{
 	Encoding,
@@ -124,58 +125,57 @@ const CACHED_MIN_UNITS: usize = 256;
 /// Entries in one generation of a [`CountCache`].
 const CACHE_GENERATION: usize = 4096;
 
-/// Bound the text retained in each cache generation like a recycled scratch
-/// buffer.
-const CACHE_GENERATION_UNITS: usize = js::SPILL_RETAIN / size_of::<u16>();
+/// Stands for a fragment's content: its length and a 128-bit hash, seeded at
+/// random per counter. Texts are not compared: two that shared a key would
+/// share a count, with odds of about 1 in 2^128 a pair.
+type FragmentKey = (usize, u128);
 
-struct CachedCount {
-	units:  Box<[u16]>,
-	tokens: u32,
-}
-
-/// Token counts of long fragments a counter tokenized recently. The hash
-/// locates a candidate; only equal UTF-16 code units may reuse its count.
+/// Token counts of long fragments a counter tokenized recently, without their
+/// text: every session and subagent has a counter.
 ///
 /// The caller memoizes settled messages, but a streaming, aborted or errored
 /// assistant turn is measured again on every pass, and its completed blocks —
 /// thinking signatures above all, kilobytes each — repeat from pass to pass.
 /// Two generations approximate an LRU: a full generation retires whole, and a
 /// hit in the retired one is promoted.
-#[derive(Default)]
 struct CountCache {
-	recent:       HashMap<u64, CachedCount>,
-	retired:      HashMap<u64, CachedCount>,
-	recent_units: usize,
+	seed:    u64,
+	recent:  HashMap<FragmentKey, u32>,
+	retired: HashMap<FragmentKey, u32>,
+}
+
+impl Default for CountCache {
+	fn default() -> Self {
+		Self {
+			seed:    RandomState::new().build_hasher().finish(),
+			recent:  HashMap::new(),
+			retired: HashMap::new(),
+		}
+	}
 }
 
 impl CountCache {
-	fn count(&mut self, encoding: utok::Encoding, units: &[u16]) -> u32 {
+	fn key(&self, units: &[u16]) -> FragmentKey {
 		// SAFETY: any `u16` slice reads as `size_of_val` initialized bytes, and
 		// `u8` has no alignment requirement.
 		let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) };
-		let key = xxh64(bytes, 0);
-		if let Some(entry) = self.recent.get(&key)
-			&& entry.units.as_ref() == units
-		{
-			return entry.tokens;
+		(units.len(), xxh3_128_with_seed(bytes, self.seed))
+	}
+
+	fn count(&mut self, encoding: utok::Encoding, units: &[u16]) -> u32 {
+		let key = self.key(units);
+		if let Some(&tokens) = self.recent.get(&key) {
+			return tokens;
 		}
-		let entry = self
+		let tokens = self
 			.retired
 			.remove(&key)
-			.filter(|entry| entry.units.as_ref() == units)
-			.unwrap_or_else(|| CachedCount { units: units.into(), tokens: encoding.count(units) });
-		if self.recent.len() >= CACHE_GENERATION
-			|| self.recent_units + units.len() > CACHE_GENERATION_UNITS
-		{
+			.unwrap_or_else(|| encoding.count(units));
+		if self.recent.len() >= CACHE_GENERATION {
 			mem::swap(&mut self.recent, &mut self.retired);
 			self.recent.clear();
-			self.recent_units = 0;
 		}
-		self.recent_units += units.len();
-		let tokens = entry.tokens;
-		if let Some(replaced) = self.recent.insert(key, entry) {
-			self.recent_units -= replaced.units.len();
-		}
+		self.recent.insert(key, tokens);
 		tokens
 	}
 }
@@ -241,7 +241,7 @@ impl MessageCounter {
 			Metric::Bytes => return utf8_len(units).div_ceil(4) as u64,
 			Metric::Tokens(encoding) => encoding,
 		};
-		if !(CACHED_MIN_UNITS..=CACHE_GENERATION_UNITS).contains(&units.len()) {
+		if units.len() < CACHED_MIN_UNITS {
 			return u64::from(encoding.count(units));
 		}
 		u64::from(self.counts.borrow_mut().count(encoding, units))
@@ -576,5 +576,39 @@ mod tests {
 		assert_eq!(cache.count(encoding, &plain), a);
 		assert_eq!(cache.count(encoding, &mixed), b);
 		assert_eq!(cache.count(encoding, &plain), a);
+	}
+
+	#[test]
+	fn a_count_outlives_one_generation_and_is_dropped_after_two_without_use() {
+		let encoding = utok::Encoding::O200kBase;
+		let mut cache = CountCache::default();
+		let fragment = |index: usize| -> Vec<u16> {
+			format!("{index:>width$}", width = CACHED_MIN_UNITS)
+				.encode_utf16()
+				.collect()
+		};
+		let kept = fragment(usize::MAX);
+		let key = cache.key(&kept);
+		// A count no tokenizer returns: reading it back proves it was not
+		// recounted.
+		let stored = u32::MAX;
+		cache.recent.insert(key, stored);
+		assert_eq!(cache.count(encoding, &kept), stored);
+
+		(0..CACHE_GENERATION).for_each(|index| _ = cache.count(encoding, &fragment(index)));
+		assert!(cache.retired.contains_key(&key));
+		assert_eq!(cache.count(encoding, &kept), stored);
+		assert!(cache.recent.contains_key(&key), "a hit in the retired generation promotes it");
+
+		(0..CACHE_GENERATION).for_each(|index| _ = cache.count(encoding, &fragment(index)));
+		assert_eq!(
+			cache.count(encoding, &kept),
+			stored,
+			"a promoted count outlives the next generation"
+		);
+
+		(0..2 * CACHE_GENERATION).for_each(|index| _ = cache.count(encoding, &fragment(index)));
+		assert_ne!(cache.count(encoding, &kept), stored);
+		assert!(cache.recent.len() + cache.retired.len() <= 2 * CACHE_GENERATION);
 	}
 }

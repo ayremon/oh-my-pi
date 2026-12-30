@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Counting message tokens no longer keeps a copy of the counted text, which held up to 8 MB for each open session and subagent.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
