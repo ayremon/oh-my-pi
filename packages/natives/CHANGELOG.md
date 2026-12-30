@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling `sed -i` or `perl -i` in the embedded shell no longer replaces the file with the part edited so far, and `sed` scripts that branch without reading (`:a;ba`) now stop.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

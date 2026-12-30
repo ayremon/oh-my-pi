@@ -326,7 +326,13 @@ fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
 		if current.borrow().is_open() { let _ = handles::close(interp, &current); }
 		current.borrow_mut().set_line_no(line);
 	}
+	let cancelled = interp.is_cancelled();
 	if let Some(inplace) = interp.argv_state().inplace.as_mut() {
+		if cancelled {
+			// The edit is incomplete: the file keeps its contents.
+			inplace.discard();
+			return Err(Flow::Cancelled);
+		}
 		if let Err(e) = inplace.finish() {
 			set_io_errno(interp, &e);
 			return Err(interp.die_msg(format!("Can't rename in-place work file: {e}")));

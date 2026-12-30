@@ -71,6 +71,11 @@ impl InPlace {
 		Ok((input, output))
 	}
 
+	/// Drop the current edit; the original stays as it is.
+	pub fn discard(&mut self) {
+		self.pending = None;
+	}
+
 	/// Close ARGVOUT and atomically publish its bytes at the original name.
 	/// On an error, the original stays intact.
 	pub fn finish(&mut self) -> io::Result<()> {

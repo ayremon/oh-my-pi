@@ -185,6 +185,27 @@ async fn signal_default_action_ends_the_program() {
 	assert_eq!(run(at_exit).await, (141, "END".into()));
 }
 
+/// Failure mode: a cancelled `perl -i` put the lines it had printed in the
+/// file's place, and the rest of the file was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_in_place_edit_leaves_the_file() {
+	let cwd = tempfile::tempdir().unwrap();
+	let text = "one\ntwo\nthree\n";
+	fs::write(cwd.path().join("file"), text).unwrap();
+	let env = [("OMP_PERL_FALLBACK", "0")];
+	let cancel = CancellationToken::new();
+	let trigger = cancel.clone();
+	tokio::spawn(async move {
+		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		trigger.cancel();
+	});
+	let argv = ["perl", "-i", "-pe", "sleep 20 if $. == 2", "file"];
+	let (status, ..) = run_extra_cancellable(&argv, b"", cwd.path(), &env, Some(cancel)).await;
+	assert_eq!(status, 130);
+	assert_eq!(fs::read_to_string(cwd.path().join("file")).unwrap(), text);
+	assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 1);
+}
+
 /// A run the shell cancels ends as perl killed by a signal does: status 130,
 /// and no END block, destructor or buffered output.
 #[tokio::test]
