@@ -5232,6 +5232,11 @@ impl SedError {
 		Self { code, message: message.to_string() }
 	}
 
+	/// Ends a cancelled run.
+	pub fn interrupted() -> Self {
+		Self::new(4, "interrupted")
+	}
+
 	/// Returns the exit status associated with this failure.
 	pub const fn code(&self) -> i32 {
 		self.code
@@ -7711,12 +7716,14 @@ impl InPlace {
 		Ok(&mut self.output)
 	}
 
-	/// Finish (potentially in-place) editing.
-	pub fn end(&mut self) -> SedResult<()> {
+	/// Finish (potentially in-place) editing. A `cancelled` edit leaves the file
+	/// as it was: its output may stop anywhere.
+	pub fn end(&mut self, cancelled: impl FnOnce() -> bool) -> SedResult<()> {
 		self.output.flush()?;
 
 		if !self.in_place {
-			return Ok(());
+			// The next input may be a pipe that never ends.
+			return if cancelled() { Err(SedError::interrupted()) } else { Ok(()) };
 		}
 
 		let orig = self.original_path.take().expect("original_path unset");
@@ -7732,6 +7739,11 @@ impl InPlace {
 		);
 		temp.close()
 			.map_err_context(|| format!("error writing temporary file {}", temp.path.quote()))?;
+
+		// Last, since writing a large file takes a while.
+		if cancelled() {
+			return Err(SedError::interrupted());
+		}
 
 		// Backup original if suffix is provided
 		if let Some(suffix) = &self.in_place_suffix {
@@ -7830,7 +7842,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(file.path(), file.path()).unwrap();
 		writeln!(buf, "updated").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| false).unwrap();
 
 		assert_eq!(read_file(file.path()), "updated\n");
 	}
@@ -7849,7 +7861,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(file.path(), file.path()).unwrap();
 		writeln!(buf, "new content").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| false).unwrap();
 
 		assert_eq!(read_file(file.path()), "new content\n");
 		assert_eq!(read_file(backup.path()), "original\n");
@@ -7872,7 +7884,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(link.path(), link.path()).unwrap();
 		writeln!(buf, "changed").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| false).unwrap();
 
 		assert_eq!(read_file(real.path()), "changed\n");
 		assert!(link.path().exists()); // Symlink still exists
@@ -7895,7 +7907,7 @@ mod tests {
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(link.path(), link.path()).unwrap();
 		writeln!(buf, "linked").unwrap();
-		inplace.end().unwrap();
+		inplace.end(|| false).unwrap();
 
 		// real file should remain untouched
 		assert_eq!(read_file(real.path()), "real\n");
@@ -7912,7 +7924,7 @@ mod tests {
 
 		let mut inplace = InPlace::new(ctx);
 		let _buf = inplace.begin(Path::new("fake.txt"), Path::new("fake.txt")).unwrap();
-		assert!(inplace.end().is_ok());
+		assert!(inplace.end(|| false).is_ok());
 	}
 }
 }
@@ -8819,7 +8831,7 @@ fn process_file(
 		// touches the (cancel-aware) stdin reader, so poll the host cancel
 		// flag here to keep long file runs abortable.
 		if host.is_cancelled() {
-			return Err(interrupted());
+			return Err(SedError::interrupted());
 		}
 		context.line_number += 1;
 		context.substitution_made = false;
@@ -8871,7 +8883,7 @@ fn process_file(
 					if target.is_some() {
 						// A script can loop without reading: `:a;ba`.
 						if host.is_cancelled() {
-							return Err(interrupted());
+							return Err(SedError::interrupted());
 						}
 						// New command to execute
 						current.clone_from(target);
@@ -8919,7 +8931,7 @@ fn process_file(
 						let (s, _) = pattern.fields_mut();
 						s.drain(..=pos);
 						if host.is_cancelled() {
-							return Err(interrupted());
+							return Err(SedError::interrupted());
 						}
 						current.clone_from(&commands);
 						continue;
@@ -9062,7 +9074,7 @@ fn process_file(
 					context.substitution_made = false;
 					if target.is_some() {
 						if host.is_cancelled() {
-							return Err(interrupted());
+							return Err(SedError::interrupted());
 						}
 						// New command to execute
 						current.clone_from(target);
@@ -9127,18 +9139,8 @@ fn process_file(
 			break;
 		}
 	}
-	// A cancelled read can look like the end of the input.
-	if host.is_cancelled() {
-		return Err(interrupted());
-	}
 
 	Ok(())
-}
-
-/// Ends a cancelled run. It must be an error: `-i` puts the output it has in
-/// the file's place otherwise, and the rest of the file is lost.
-fn interrupted() -> SedError {
-	SedError::new(4, "interrupted")
 }
 
 /// Finish a pending `N` when there is no next record; `n` printed its pattern
@@ -9269,7 +9271,7 @@ pub fn process_all_files(
 			finish_pending_input(output, context)?;
 		}
 
-		in_place.end()?;
+		in_place.end(|| host.is_cancelled())?;
 
 		if context.stop_processing {
 			break;
@@ -11692,35 +11694,107 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 	}
 
-	/// Failure mode: a cancelled `sed -i` put the lines it had written in the
-	/// file's place, and the rest of the file was lost. A script that branches
-	/// without reading never noticed the cancel at all.
+	/// Starts `sed ARGS` in `dir` on another thread, and returns once its
+	/// script has created the file `started`.
+	fn start(
+		dir: &std::path::Path,
+		args: &[&str],
+		mut host: crate::host::Host,
+	) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<i32>) {
+		let cancel = host.cancel_flag_for_test();
+		let argv = std::iter::once("sed").chain(args.iter().copied());
+		let parsed = <Sed as clap::Parser>::try_parse_from(argv).unwrap();
+		let (done, ended) = std::sync::mpsc::channel();
+		std::thread::spawn(move || done.send(crate::host::run_caught::<Sed>(parsed, &mut host)));
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+		while !dir.join("started").exists() {
+			assert!(std::time::Instant::now() < deadline, "{args:?}: not started");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+		(cancel, ended)
+	}
+
+	fn start_in_place(
+		dir: &std::path::Path,
+		script: &str,
+	) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<i32>) {
+		start(dir, &["-i", "-e", script, "file"], crate::host::Host::for_test("sed", "", dir).0)
+	}
+
+	/// Failure mode: a script that branches without reading never noticed a
+	/// cancel, and kept a core busy until the host ended.
 	#[test]
-	fn a_cancelled_in_place_edit_ends_and_leaves_the_file() {
-		let text = "one\ntwo\nthree\n";
-		for script in ["s/o/0/", ":a;ba", ":a;s/o/o/;ta", "s/^/x\\n/;D"] {
+	fn a_cancelled_branch_loop_ends_and_leaves_the_file() {
+		for script in [":a;ba", ":a;s/o/o/;ta", "s/^/x\\n/;D"] {
 			let dir = tempfile::tempdir().unwrap();
-			let path = dir.path().join("file");
-			std::fs::write(&path, text).unwrap();
-			let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
-			let cancel = host.cancel_flag_for_test();
-			let loops = script != "s/o/0/";
-			// The first script is cancelled before its first line, the others
-			// while they loop.
-			cancel.store(!loops, std::sync::atomic::Ordering::Relaxed);
-			let (done, ended) = std::sync::mpsc::channel();
-			std::thread::spawn(move || {
-				let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-i", script, "file"]).unwrap();
-				let _ = done.send(crate::host::run_caught::<Sed>(parsed, &mut host));
-			});
-			if loops {
-				assert!(ended.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "{script}");
-				cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-			}
+			std::fs::write(dir.path().join("file"), "one\ntwo\n").unwrap();
+			let (cancel, ended) = start_in_place(dir.path(), &format!("e echo > started\n{script}"));
+			cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+			assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(10)), Ok(4), "{script}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("file")).unwrap(), "one\ntwo\n", "{script}");
+			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "{script}: temporary file left");
+		}
+	}
+
+	/// Failure mode: `sed -i`, cancelled after it last looked, put the lines it
+	/// had written in the file's place, and the rest was lost. `Q` returned
+	/// without looking.
+	#[cfg(unix)]
+	#[test]
+	fn an_edit_cancelled_on_its_last_line_leaves_the_file() {
+		let text = "one\ntwo\nthree\n";
+		for (last, cancelled, left) in
+			[("", true, text), ("3q", true, text), ("3Q", true, text), ("3Q", false, "One\ntwo\n")]
+		{
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("file"), text).unwrap();
+			let wait = "3e echo > started; while [ ! -e go ]; do sleep 0.01; done";
+			let (cancel, ended) = start_in_place(dir.path(), &format!("s/^o/O/\n{wait}\n{last}"));
+			cancel.store(cancelled, std::sync::atomic::Ordering::Relaxed);
+			std::fs::write(dir.path().join("go"), "").unwrap();
 			let code = ended.recv_timeout(std::time::Duration::from_secs(10));
-			assert_eq!(code, Ok(4), "{script}");
-			assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{script}");
-			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{script}: temporary file left");
+			assert_eq!(code, Ok(if cancelled { 4 } else { 0 }), "{last}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("file")).unwrap(), left, "{last}");
+			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3, "{last}: temporary file left");
+		}
+	}
+
+	/// Failure mode: a run cancelled at the end of one file went on to read the
+	/// next, and hung there when that was a pipe nobody closed.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancelled_run_does_not_read_the_next_file() {
+		struct Watched(std::sync::Arc<std::sync::atomic::AtomicBool>);
+		impl std::io::Read for Watched {
+			fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+				self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+				Ok(0)
+			}
+		}
+		impl std::io::Write for Watched {
+			fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+				unreachable!("standard input is only read")
+			}
+
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+		impl crate::openfile::Stream for Watched {}
+
+		for cancelled in [true, false] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("file"), "one\n").unwrap();
+			let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+			let wait = "e echo > started; while [ ! -e go ]; do sleep 0.01; done";
+			let stdin = Box::new(Watched(read.clone()));
+			let (host, _capture) = crate::host::Host::for_test_with_stdin("sed", stdin, dir.path());
+			let (cancel, ended) = start(dir.path(), &["-s", "-n", "-e", wait, "file", "-"], host);
+			cancel.store(cancelled, std::sync::atomic::Ordering::Relaxed);
+			std::fs::write(dir.path().join("go"), "").unwrap();
+			let code = ended.recv_timeout(std::time::Duration::from_secs(10));
+			assert_eq!(code, Ok(if cancelled { 4 } else { 0 }));
+			assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), !cancelled);
 		}
 	}
 }
