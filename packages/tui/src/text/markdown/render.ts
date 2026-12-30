@@ -14,7 +14,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Theme, themeCacheId } from "../../theme/contract";
-import { highlightCode, supportsLanguage } from "../highlight";
+import { highlightCode, supportsLanguage, Highlighter as LabHL, renderSpans as labSpans } from "../highlight";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
@@ -828,8 +828,28 @@ function sizedHeading(r: Renderer, token: Tokens.Heading, width: number): string
 	return styles.heading(1, styles.bold(styles.underline(sized)));
 }
 
+let labFence: { lang: string | undefined; width: number; text: string; rows: string[]; hl: LabHL } | undefined;
 /** Padded rows of top-level `token`: a sized H1 over its reserved rows, or the block as `renderBlock` draws it. */
 function renderTopBlock(r: Renderer, token: Token, contentWidth: number, width: number, paddingX: number): string[] {
+	if (process.env.LAB_FENCE && r.fence?.token === token && r.options.codeFrame !== true) {
+		const code = (token as Tokens.Code).text;
+		const lang = fenceLanguage(token as Tokens.Code);
+		const done = code.slice(0, code.lastIndexOf("\n") + 1);
+		const ind = spaces(r.options.codeIndent ?? 2);
+		const ww = ind === "" ? r.fullWidth : contentWidth;
+		const row = (t: string): Row[] => (ind === "" ? (t === "" ? [{ literal: "" }] : wrap(t, ww).map(literal => ({ literal }))) : wrap(ind + t, ww));
+		const bar = (t: string): Row[] => (ind === "" ? wrap(t, ww).map(literal => ({ literal })) : wrap(t, ww));
+		let c = labFence;
+		if (!c || c.lang !== lang || c.width !== width || !done.startsWith(c.text)) {
+			c = labFence = { lang, width, text: "", rows: padRows(bar(r.styles.codeBorder(`\`\`\`${lang ?? ""}`)), width, paddingX), hl: new LabHL(lang) };
+		}
+		if (done.length > c.text.length) {
+			for (const line of c.hl.push(done.slice(c.text.length))) c.rows.push(...padRows(row(labSpans(line, r.options.theme)), width, paddingX));
+			c.text = done;
+		}
+		r.fence.head = c.rows.length;
+		return [...c.rows, ...padRows(row(code.slice(done.length)), width, paddingX), ...padRows(bar(r.styles.codeBorder("```")), width, paddingX)];
+	}
 	const sized = token.type === "heading" ? sizedHeading(r, token as Tokens.Heading, contentWidth) : undefined;
 	if (sized === undefined) return padRows(renderBlock(r, token, contentWidth, r.prose), width, paddingX);
 	const rows = [sized];
