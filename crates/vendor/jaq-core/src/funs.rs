@@ -1,7 +1,7 @@
 use crate::native::{bome, v, Filter, Fun};
 use crate::filter::{first_then,n_item,n_map,n_once,paths_node,run_node,valid_path,INode,Item,Payload};
 use crate::pull::{Action, Input, Node};
-use crate::{Bind, Cv, DataT, Error, Exn, Native, RcList, RunPtr, ValT, ValX};
+use crate::{Bind, Cv, DataT, Error, Exn, Native, RcList, RunPtr, ValR, ValT, ValX};
 use alloc::{boxed::Box, vec::Vec};
 
 pub fn run<D: DataT>() -> Box<[Filter<RunPtr<D>>]>
@@ -14,7 +14,7 @@ where
             let by = cv.0.pop_var();
             let to = cv.0.pop_var();
             let from = cv.0.pop_var();
-            Box::new(range(Ok(from), to, by))
+            Box::new(range(from, to, by))
         }),
     ])
 }
@@ -26,22 +26,22 @@ where
 ///   elif $by < 0 then $init|while(. > $upto; . + $by)
 ///   else empty end;
 /// ~~~
-fn range<V: ValT>(mut from: ValX<V>, to: V, by: V) -> impl Iterator<Item = ValX<V>> {
+///
+/// Its size hint tells when it is exhausted.
+fn range<'a, V: ValT + 'a>(from: V, to: V, by: V) -> impl Iterator<Item = ValX<'a, V>> {
     use core::cmp::Ordering::{Equal, Greater, Less};
     let cmp = by.partial_cmp(&0.into()).unwrap_or(Equal);
-    core::iter::from_fn(move || match from.clone() {
-        Ok(x) => match cmp {
-            Greater => x < to,
-            Less => x > to,
-            Equal => false,
-        }
-        .then(|| core::mem::replace(&mut from, (x + by.clone()).map_err(Exn::from))),
-        e @ Err(_) => {
-            // return None after the error
-            from = Ok(to.clone());
-            Some(e)
-        }
+    let within = move |x: &V| match cmp {
+        Greater => *x < to,
+        Less => *x > to,
+        Equal => false,
+    };
+    let first = within(&from).then_some(Ok(from));
+    core::iter::successors(first, move |x: &ValR<V>| match x.clone().ok()? + by.clone() {
+        Ok(x) => within(&x).then_some(Ok(x)),
+        e => Some(e),
     })
+    .map(|x| x.map_err(Exn::from))
 }
 
 type PathCv<'a,D> = Cv<'a,D,(<D as DataT>::V<'a>,RcList<<D as DataT>::V<'a>>)>;
@@ -94,6 +94,11 @@ struct Take<'a,D:DataT> {
 }
 
 impl<'a,D:DataT> Node<'a,Item<'a,D>> for Take<'a,D> {
+    fn last(&self, child_last: bool) -> bool {
+        let spent = |n: &D::V<'a>| matches!(self.kind,Kind::Limit) && !(*n > 0.into());
+        self.done || child_last || self.count.as_ref().is_some_and(spent)
+    }
+
     fn resume(&mut self, input: Input<Item<'a,D>>) -> Action<'a,Item<'a,D>> {
         if self.done { return Action::Done }
         match input {

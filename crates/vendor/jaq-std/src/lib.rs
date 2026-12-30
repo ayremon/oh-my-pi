@@ -435,19 +435,14 @@ fn toboolean<V: ValT>(v: V) -> ValR<V> {
 }
 
 /// jq's RANGE opcode behind `range/2`: numbers from `from` below `upto`, by 1.
+/// Its size hint tells when it is exhausted.
 fn range<'a, V: ValT + 'a>(from: V, upto: V) -> Box<dyn Iterator<Item = ValX<'a, V>> + 'a> {
-    let (Some(mut x), Some(upto)) = (from.as_f64(), upto.as_f64()) else {
+    let (Some(x), Some(upto)) = (from.as_f64(), upto.as_f64()) else {
         return box_once(Err(Exn::from(Error::str("Range bounds must be numeric"))));
     };
-    let mut first = Some(from);
-    Box::new(core::iter::from_fn(move || {
-        if !(x < upto) {
-            return None;
-        }
-        let out = first.take().unwrap_or_else(|| V::from(x));
-        x += 1.0;
-        Some(Ok(out))
-    }))
+    let next = move |x: f64| (x < upto).then_some(x);
+    let rest = core::iter::successors(next(x + 1.0), move |x| next(x + 1.0));
+    Box::new(next(x).map(|_| from).into_iter().chain(rest.map(V::from)).map(Ok))
 }
 
 #[allow(clippy::unit_arg)]

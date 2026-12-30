@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed the built-in `jq` using gigabytes of memory on small inputs when `reduce` or `foreach` (or a loop such as `until`) updates a nested path like `.counts[$x.name] += 1`, and in `flatten`, `gsub` and `pick`. Loops whose steps contain an update, `reduce` or `foreach` no longer fail with `filter recursion too deep` after about 500,000 steps ([#25106](https://github.com/can1357/oh-my-pi/issues/25106), [#25435](https://github.com/can1357/oh-my-pi/pull/25435) by [@ayremon](https://github.com/ayremon)).
 - On Windows, pasting a Win+Shift+S screenshot attaches it again instead of failing with "Image not found" or "Clipboard is empty" ([#24970](https://github.com/can1357/oh-my-pi/issues/24970)).
 - Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
 - Cancelling `sed -i` or `perl -i`, or letting it time out, no longer cuts off the file it was editing ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).

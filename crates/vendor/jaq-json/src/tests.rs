@@ -448,3 +448,99 @@ fn deep_delpaths() {
         assert!(node.delpaths(&arr(alloc::vec![arr(too)])).is_err());
     });
 }
+
+/// Run `code` on `null` with a filter `seen` that yields its input and records
+/// the array there: its outputs, whether every recorded array had the same
+/// buffer, and how many of them were alive at the last `seen`.
+fn trace_arrays(code: &str) -> (Vec<String>, bool, usize) {
+    #[cfg(not(feature = "sync"))]
+    use alloc::rc::Weak;
+    #[cfg(feature = "sync")]
+    use alloc::sync::Weak;
+    use core::cell::RefCell;
+    use jaq_core::{data, load, native, unwrap_valr, Compiler, Ctx, Vars};
+
+    #[derive(Default)]
+    struct Seen {
+        buffers: Vec<*const Val>,
+        arrays: Vec<Weak<Vec<Val>>>,
+        alive: usize,
+    }
+    std::thread_local! {
+        static SEEN: RefCell<Seen> = RefCell::default();
+    }
+    type Data = data::JustLut<Val>;
+    let seen = native::run::<Data>(("seen", native::v(0), |cv| {
+        let Val::Arr(a) = &cv.1 else { panic!("not an array: {}", cv.1) };
+        SEEN.with_borrow_mut(|seen| {
+            seen.buffers.push(a.as_ptr());
+            seen.arrays.push(Rc::downgrade(a));
+            seen.alive = seen.arrays.iter().filter(|a| a.strong_count() > 0).count();
+        });
+        box_once(Ok(cv.1))
+    }));
+    SEEN.take();
+    // Natives that the prelude expects its host to provide.
+    let host = [("halt_error", 1), ("debug", 0)]
+        .map(|(name, arity)| native::run::<Data>((name, native::v(arity), |_| unreachable!())));
+
+    let defs = jaq_core::defs().chain(jaq_std::defs()).chain(defs());
+    let funs = jaq_core::funs().chain(jaq_std::funs()).chain(funs()).chain(host).chain([seen]);
+    let arena = load::Arena::default();
+    let modules = load::Loader::new(defs).load(&arena, load::File { code, path: () }).unwrap();
+    let filter = Compiler::default().with_funs(funs).compile(modules).unwrap();
+    let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
+    let out = filter.id.run((ctx, Val::Null)).map(|x| alloc::format!("{}", unwrap_valr(x).unwrap())).collect();
+    let Seen { buffers, alive, .. } = SEEN.take();
+    assert!(buffers.len() >= 3, "{code}");
+    (out, buffers.windows(2).all(|w| w[0] == w[1]), alive)
+}
+
+#[test]
+fn folds_update_nested_paths_in_place() {
+    let rows = "[[0,0,0,0,0],1]";
+    for (step, expected) in [
+        (".[0][$i] = $i", "[[0,1,2,3,4],1]"),
+        (".[0][$i] += 1", "[[1,1,1,1,1],1]"),
+        (".[0][$i] //= 1", "[[0,0,0,0,0],1]"),
+        (".[0][{k:$i}.k] += $i", "[[0,1,2,3,4],1]"),
+        (".[0][range($i; $i+1)] = $i", "[[0,1,2,3,4],1]"),
+        (".[0][range($i; $i+1; 1)] = $i", "[[0,1,2,3,4],1]"),
+        (".[0][$i | tostring | fromjson] = $i", "[[0,1,2,3,4],1]"),
+        (".[0][.[1]] = $i", "[[0,4,0,0,0],1]"),
+        (".[0][$i:$i+1] = [$i]", "[[0,1,2,3,4],1]"),
+        (".[1] = .[0][$i] + $i", "[[0,0,0,0,0],4]"),
+        (".[1] = ([$i][0] | reduce . as $x (0; . + $x))", "[[0,0,0,0,0],4]"),
+        (".[1] += reduce range($i) as $x (0; . + 1)", "[[0,0,0,0,0],11]"),
+    ] {
+        let code = alloc::format!("reduce range(5) as $i ({rows}; {step} | seen)");
+        assert_eq!(trace_arrays(&code), ([expected.to_owned()].into(), true, 1), "{code}");
+        let code = alloc::format!("last(foreach range(5) as $i ({rows}; {step} | seen))");
+        let (out, _, alive) = trace_arrays(&code);
+        // the state, and the output that `last` holds
+        assert_eq!((out, alive), ([expected.to_owned()].into(), 2), "{code}");
+    }
+}
+
+#[test]
+fn loops_do_not_keep_earlier_states() {
+    for (code, expected) in [
+        ("[[0], 0] | until(.[0][0] == 5; .[0][0] += 1 | seen)", "[[5],0]"),
+        ("last([[0], 0] | recurse(if .[0][0] == 5 then empty else .[0][0] += 1 | seen end) | .[1])", "0"),
+        ("reduce range(5) as $i ([[0]]; .[0][0] += first(1,2) | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; .[0][0] += last(2,1) | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; .[0][0] += limit(1; 1,2) | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; .[0][0] += skip(1; 2,1) | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; foreach 1 as $j (.; .[0][0] += 1) | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; foreach range(1) as $j (.; .[0][0] += 1; .) | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; (first(.[])[0]) += 1 | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([[0]]; (.[0] // .[1])[0] += 1 | seen)", "[[5]]"),
+        ("reduce range(5) as $i ([]; . + ([$i] | reduce .[] as $x ([]; . + [$x])) | seen)", "[0,1,2,3,4]"),
+        ("[[0],[1,[2]],[3,4]] | reduce .[] as $x ([]; . + ($x | flatten) | seen)", "[0,1,2,3,4]"),
+        ("reduce range(5) as $i ([]; .[$i] = ({a:$i} | pick(.a) | .a) | seen)", "[0,1,2,3,4]"),
+        ("reduce range(5) as $i ([]; .[$i] = (\"a\" | gsub(\"a\"; \"b\")) | seen)", r#"["b","b","b","b","b"]"#),
+    ] {
+        let (out, _, alive) = trace_arrays(code);
+        assert_eq!((out, alive), ([expected.to_owned()].into(), 1), "{code}");
+    }
+}

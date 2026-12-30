@@ -243,12 +243,16 @@ impl<'a, T: 'a, F: FnMut(T, bool) -> Result<Box<dyn Node<'a, T> + 'a>, T> + 'a> 
             Input::Item(x) if self.outer => {
                 self.outer_last = last;
                 match (self.f)(x, last) {
-                    Ok(child) => { self.outer = false; Action::Descend(child) },
+                    // A child that is done must not keep its input shared.
+                    Ok(child) => {
+                        self.outer = false;
+                        if last { Action::Replace(child) } else { Action::Descend(child) }
+                    },
                     Err(x) => Action::Yield(x),
                 }
             },
             Input::Item(x) => Action::Yield(x),
-            Input::End if self.outer => Action::Done,
+            Input::End if self.outer || self.outer_last => Action::Done,
             Input::End => {
                 self.outer = true;
                 Action::Continue
@@ -319,6 +323,12 @@ impl<T> Clone for Replay<T> {
 }
 
 impl<T> Replay<T> {
+    /// Whether the source is known to have no item at `index` or after it.
+    pub fn ends_at(&self, index: usize) -> bool {
+        let replay = self.0.borrow();
+        replay.done && index >= replay.first + replay.items.len()
+    }
+
     /// Create an empty cache, with a copy operation for its items.
     pub fn new(copy: fn(&T) -> T) -> Self {
         Self(Rc::new(RefCell::new(ReplayState { frame: None, first: 0, items: VecDeque::new(), done: false, waiter: None, copy })))
@@ -329,6 +339,8 @@ impl<T> Replay<T> {
 pub fn with_replay<'a, T: 'a>(replay: Replay<T>, source: Box<dyn Node<'a,T> + 'a>, body: Box<dyn Node<'a,T> + 'a>) -> Box<dyn Node<'a,T> + 'a> {
     struct Scope<'a,T>(Option<(Replay<T>, Box<dyn Node<'a,T> + 'a>, Box<dyn Node<'a,T> + 'a>)>);
     impl<'a,T: 'a> Node<'a,T> for Scope<'a,T> {
+        fn last(&self, child_last: bool) -> bool { child_last }
+
         fn resume(&mut self, input: Input<T>) -> Action<'a,T> {
             match input {
                 Input::Start => self.0.take().map_or(Action::Continue, |(r,xs,body)| Action::ReplayScope(r,xs,body)),
@@ -409,6 +421,22 @@ impl<'a, T: 'a> Driver<'a, T> {
         child
     }
 
+    /// Remove an exhausted child and everything it drives.
+    fn remove(&mut self, id: usize) {
+        let frame = self.frame(id);
+        let (parent, older) = (frame.parent, frame.older);
+        let top = self.frame(parent).child;
+        if top == id {
+            self.frame(parent).child = older;
+        } else {
+            // A replay scope has two children: its body and its
+            // source. The source finishes while the body waits.
+            debug_assert_eq!(self.frame(top).older, id);
+            self.frame(top).older = older;
+        }
+        self.discard(id);
+    }
+
     fn discard(&mut self, mut id: usize) {
         loop {
             let frame = self.frames[id].take().unwrap();
@@ -441,25 +469,14 @@ impl<'a, T: 'a> Driver<'a, T> {
                         self.discard(i);
                         return None;
                     }
-                    let p = self.frame(i).parent;
-                    let top = self.frame(p).child;
-                    let older = self.frame(i).older;
-                    if top == i {
-                        self.frame(p).child = older;
-                    } else {
-                        // A replay scope has two children: its body and its
-                        // source. The source finishes while the body waits.
-                        debug_assert_eq!(self.frame(top).older, i);
-                        self.frame(top).older = older;
-                    }
                     let target = if let Some(replay) = self.frame(i).replay.take() {
                         let mut replay = replay.0.borrow_mut();
                         replay.done = true;
                         let (waiter, offset, _) = replay.waiter.take().unwrap();
                         self.replay_offset = offset;
                         waiter
-                    } else { p };
-                    self.discard(i);
+                    } else { self.frame(i).parent };
+                    self.remove(i);
                     self.active = target;
                     input = Input::End;
                 },
@@ -467,7 +484,7 @@ impl<'a, T: 'a> Driver<'a, T> {
                 Action::Yield(x) => {
                     last = self.frame(i).node.last(child_last);
                     let frame = self.frames[i].as_ref().unwrap();
-                    self.active = if let Some(replay) = &frame.replay {
+                    self.active = if let Some(replay) = frame.replay.clone() {
                         let mut replay = replay.0.borrow_mut();
                         let (waiter, offset, retain) = replay.waiter.take().unwrap();
                         if retain {
@@ -478,6 +495,12 @@ impl<'a, T: 'a> Driver<'a, T> {
                             replay.first += 1;
                         }
                         self.replay_offset = offset;
+                        if last {
+                            // The consumer updates the input in place once
+                            // its source no longer shares it.
+                            replay.done = true;
+                            self.remove(i);
+                        }
                         waiter
                     } else { frame.parent };
                     input = Input::Item(x);
