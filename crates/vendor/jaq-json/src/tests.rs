@@ -544,3 +544,64 @@ fn loops_do_not_keep_earlier_states() {
         assert_eq!((out, alive), ([expected.to_owned()].into(), 1), "{code}");
     }
 }
+
+#[test]
+fn iterating_a_shared_container_does_not_copy_it() {
+    let a = arr(alloc::vec![Val::from(1isize), Val::from(2isize)]);
+    let o = obj(alloc::vec![("k", Val::from(1isize)), ("a", Val::from(2isize))]);
+    for v in [a, o] {
+        let count = |v: &Val| match v {
+            Val::Arr(a) => Rc::strong_count(a),
+            Val::Obj(o) => Rc::strong_count(o),
+            _ => unreachable!(),
+        };
+        let mut values = v.clone().values();
+        assert_eq!(count(&v), 2);
+        assert_eq!(values.next(), Some(Ok(Val::from(1isize))));
+        assert_eq!(values.next(), Some(Ok(Val::from(2isize))));
+        assert_eq!(values.next(), None);
+        drop(values);
+        assert_eq!(count(&v), 1);
+    }
+}
+
+#[test]
+fn delpaths_updates_an_unshared_parent_in_place() {
+    let v = read::parse_single(br#"[{"a":1,"b":2},3]"#).unwrap();
+    let paths = read::parse_single(br#"[[0,"a"]]"#).unwrap();
+    let buffer = |v: &Val| v.as_arr().unwrap().as_ptr();
+    let before = buffer(&v);
+    let v = v.delpaths(&paths).unwrap();
+    assert_eq!(buffer(&v), before);
+    assert_eq!(alloc::format!("{v}"), r#"[{"b":2},3]"#);
+}
+
+#[test]
+fn natives_own_their_input() {
+    for step in ["setpath([$i]; $i)", "setpath([$i | tostring | fromjson]; $i)"] {
+        let code = alloc::format!("reduce range(5) as $i ([0,0,0,0,0]; {step} | seen)");
+        assert_eq!(trace_arrays(&code), (["[0,1,2,3,4]".to_owned()].into(), true, 1), "{code}");
+    }
+}
+
+#[test]
+fn deleting_keys_keeps_the_others_in_order() {
+    let o = read::parse_single(br#"{"d":0,"b":1,"a":2,"c":3,"e":4}"#).unwrap();
+    for (paths, expected) in [
+        // few entries behind the keys: removed one by one
+        (r#"[["e"]]"#, r#"{"d":0,"b":1,"a":2,"c":3}"#),
+        (r#"[["c"],["e"],["e"],["x"]]"#, r#"{"d":0,"b":1,"a":2}"#),
+        (r#"[["d"]]"#, r#"{"b":1,"a":2,"c":3,"e":4}"#),
+        // many: removed in one pass
+        (r#"[["a"],["d"],["x"]]"#, r#"{"b":1,"c":3,"e":4}"#),
+        (r#"[["a"],["b"],["c"],["d"],["e"]]"#, "{}"),
+        (r#"[["x"]]"#, r#"{"d":0,"b":1,"a":2,"c":3,"e":4}"#),
+    ] {
+        let paths = read::parse_single(paths.as_bytes()).unwrap();
+        let left = o.clone().delpaths(&paths).unwrap();
+        assert_eq!(alloc::format!("{left}"), expected);
+        // lookups still find every key at its new place
+        let Val::Obj(left) = left else { unreachable!() };
+        assert!(left.iter().enumerate().all(|(i, (k, _))| left.get_index_of(k) == Some(i)));
+    }
+}
