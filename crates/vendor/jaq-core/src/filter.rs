@@ -217,7 +217,7 @@ fn n_collect<'a,D:DataT>(child: INode<'a,D>) -> INode<'a,D> {
 }
 
 fn n_from<'a, D: DataT>(it: ValXs<'a, D::V<'a>>) -> INode<'a, D> {
-    Box::new(pull::FromIter::new(Box::new(it.map(|x| x.map(Payload::Val)))))
+    Box::new(pull::FromIter::exact(Box::new(it.map(|x| x.map(Payload::Val)))))
 }
 
 fn item_truthy<'a, D: DataT>(it: &Item<'a, D>) -> bool {
@@ -477,13 +477,14 @@ fn build_run<'a, D: DataT>(id: Id, (ctx, input): Cv<'a, D>) -> Built<'a, D> {
             })
         },
         Ast::Native(id, args) => {
-            let native = &cv.0.lut().funs[*id].run;
+            let native = &cv.0.lut().funs[*id];
             let cvs = nbind_vars(args, cv.0.with_vars(Vars::new([])), (cv.0, exn::CallInput::Run(cv.1)));
             n_ok(cvs, move |x| {
                 let Payload::Cv(ctx, v) = x else { unreachable!() };
                 let cv = (ctx, v.unwrap_run());
-                match native {
-                    NativeRun::Leaf(run) => n_from(run(cv)),
+                match native.run {
+                    NativeRun::Leaf(run) if native.exact => n_from(run(cv)),
+                    NativeRun::Leaf(run) => Box::new(pull::FromIter::new(Box::new(run(cv).map(|x| x.map(Payload::Val))))),
                     NativeRun::Eval(run) => run(cv),
                 }
             })
@@ -1012,7 +1013,7 @@ impl<'a, D: DataT> NodeT<'a, Item<'a, D>> for LabelNode<'a, D> {
 type Eval<'a, D, T> = fn(Id, Cv<'a, D, T>) -> INode<'a, D>;
 
 fn paths_from<'a, D: DataT>(it: ValPathXs<'a, D::V<'a>>) -> INode<'a, D> {
-    Box::new(pull::FromIter::new(Box::new(it.map(|x| x.map(|(v, p)| Payload::ValPath(v, p))))))
+    Box::new(pull::FromIter::exact(Box::new(it.map(|x| x.map(|(v, p)| Payload::ValPath(v, p))))))
 }
 
 fn invalidate_paths<'a, D: DataT>(child: INode<'a, D>) -> INode<'a, D> {
@@ -1445,7 +1446,7 @@ fn update_by_paths_node<'a,D:DataT>(id: Id, cv: Cv<'a,D>, f: Updater<'a,D>) -> I
                     });
                     let f = self.f.clone();
                     self.applying = true;
-                    Action::Descend(n_reduce(Box::new(pull::FromIter::new(Box::new(iter))), self.root.take().unwrap(), move |p, v| {
+                    Action::Descend(n_reduce(Box::new(pull::FromIter::exact(Box::new(iter))), self.root.take().unwrap(), move |p, v| {
                         let Payload::Parts(parts) = p else { unreachable!() };
                         if parts.is_empty() { first_then(f.apply(v), |x| n_item(x.unwrap_or_else(|| Ok(Payload::Val(D::V::null()))))) }
                         else { concrete_update(parts.into(), 0, v, f.clone()) }
@@ -1692,6 +1693,7 @@ impl<'a, D: DataT> NodeT<'a, Item<'a, D>> for ModifyNode<'a, D> {
 /// A filter which is implemented using function pointers.
 pub struct Native<D: DataT + ?Sized> {
     run: NativeRun<D>,
+    exact: bool,
     paths: Option<PathsPtr<D>>,
     update: Option<UpdatePtr<D>>,
 }
@@ -1713,12 +1715,20 @@ pub type UpdatePtr<D> = for<'a> fn(Cv<'a, D>, Updater<'a,D>) -> INode<'a,D>;
 impl<D: DataT> Native<D> {
     /// Create a native leaf that does not call user filters.
     pub const fn new(run: RunPtr<D>) -> Self {
-        Self { run: NativeRun::Leaf(run), paths: None, update: None }
+        Self { run: NativeRun::Leaf(run), exact: false, paths: None, update: None }
+    }
+
+    /// Let evaluation drop a leaf's iterator once its size hint says that it
+    /// has no more items, instead of polling it for `None`: a fold can then
+    /// update its state in place. Only for iterators that do nothing else when
+    /// they end.
+    pub const fn exact(self) -> Self {
+        Self { exact: true, ..self }
     }
 
     /// Create a native filter that can evaluate user filters on the shared driver.
     pub const fn resumable(run: RunNodePtr<D>) -> Self {
-        Self { run: NativeRun::Eval(run), paths: None, update: None }
+        Self { run: NativeRun::Eval(run), exact: false, paths: None, update: None }
     }
 
     /// Specify a paths function (used for `path(...)`).

@@ -28,7 +28,7 @@ mod time;
 use alloc::string::String;
 use alloc::{boxed::Box, vec::Vec};
 use jaq_core::box_iter::box_once;
-use jaq_core::native::{bome, run, v, Filter, Fun};
+use jaq_core::native::{bome, run_exact, v, Filter, Fun};
 
 use jaq_core::{load, DataT, Error, Exn, RunPtr, ValR, ValX};
 
@@ -66,7 +66,7 @@ pub fn base_funs<D: DataT>() -> impl Iterator<Item = Fun<D>>
 where
     for<'a> D::V<'a>: ValT,
 {
-    base_run().into_vec().into_iter().map(run)
+    base_run().into_vec().into_iter().map(run_exact)
 }
 
 /// Supplementary set of filters that are generic over the value type.
@@ -83,7 +83,7 @@ where
 {
     [std(), format(), math::funs(), regex::funs(), time::funs()]
         .into_iter()
-        .flat_map(|fs| fs.into_vec().into_iter().map(run))
+        .flat_map(|fs| fs.into_vec().into_iter().map(run_exact))
 }
 
 /// Values that the standard library can operate on.

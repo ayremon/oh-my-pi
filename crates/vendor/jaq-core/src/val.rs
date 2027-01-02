@@ -95,11 +95,17 @@ pub trait ValT:
     /// This is used to collect the paths of `.[]`.
     /// It should yield any `key` for which `value | .[key]` is defined,
     /// as well as its output.
+    ///
+    /// Evaluation may drop the iterator as soon as its size hint says that it has
+    /// no more items, so nothing may depend on polling it to its end.
     fn key_values(self) -> BoxIter<'static, ValR<(Self, Self), Self>>;
 
     /// Yield the children of a value.
     ///
     /// This is used by `.[]`.
+    ///
+    /// Evaluation may drop the iterator as soon as its size hint says that it has
+    /// no more items, so nothing may depend on polling it to its end.
     fn values(self) -> alloc::boxed::Box<dyn Iterator<Item = ValR<Self>>>;
 
     /// Yield the child of a value at the given index.

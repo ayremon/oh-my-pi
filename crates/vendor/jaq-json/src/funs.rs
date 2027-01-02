@@ -3,7 +3,7 @@ use alloc::{boxed::Box, vec::Vec};
 use bstr::ByteSlice;
 use bytes::Bytes;
 use jaq_core::box_iter::BoxIter;
-use jaq_core::native::{bome, run, unary, v, Filter, Fun};
+use jaq_core::native::{bome, run_exact, unary, v, Filter, Fun};
 use jaq_core::{DataT, RunPtr};
 use jaq_std::ValT as _;
 
@@ -238,7 +238,7 @@ pub fn bytes_valrs(b: Bytes, f: impl FnOnce(&[u8]) -> ValRs) -> ValRs<'static> {
 
 /// Functions of the standard library.
 pub fn funs<D: for<'a> DataT<V<'a> = Val>>() -> impl Iterator<Item = Fun<D>> {
-    base().into_vec().into_iter().map(run)
+    base().into_vec().into_iter().map(run_exact)
 }
 
 fn base<D: for<'a> DataT<V<'a> = Val>>() -> Box<[Filter<RunPtr<D>>]> {

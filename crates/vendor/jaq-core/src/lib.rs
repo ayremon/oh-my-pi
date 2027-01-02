@@ -147,6 +147,6 @@ pub fn funs<D: DataT>() -> impl Iterator<Item = native::Filter<Native<D>>>
 where
     for<'a> D::V<'a>: ValT,
 {
-    let run = funs::run().into_vec().into_iter().map(native::run);
+    let run = funs::run().into_vec().into_iter().map(native::run_exact);
     run.chain(funs::resumable())
 }

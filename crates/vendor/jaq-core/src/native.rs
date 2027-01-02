@@ -15,6 +15,12 @@ pub fn run<D: DataT>((name, arity, run): Filter<RunPtr<D>>) -> Fun<D> {
     (name, arity, Native::new(run))
 }
 
+/// Like [`run`], for a filter whose iterators do nothing when they end; see
+/// [`Native::exact`].
+pub fn run_exact<D: DataT>((name, arity, run): Filter<RunPtr<D>>) -> Fun<D> {
+    (name, arity, Native::new(run).exact())
+}
+
 /// Node returned by a resumable native filter.
 pub type EvalNode<'a,D> = crate::filter::INode<'a,D>;
 

@@ -120,20 +120,29 @@ impl<'a, T: 'a> Node<'a, T> for Empty {
 }
 
 /// A node over an existing iterator.
-pub struct FromIter<'a, T>(BoxIter<'a, T>);
+pub struct FromIter<'a, T> {
+    iter:  BoxIter<'a, T>,
+    exact: bool,
+}
 
 impl<'a, T> FromIter<'a, T> {
-    /// Create a node yielding the items of `iter`.
+    /// Create a node yielding the items of `iter` and polling it to its end.
     pub fn new(iter: BoxIter<'a, T>) -> Self {
-        Self(iter)
+        Self { iter, exact: false }
+    }
+
+    /// Create a node that may drop `iter` once its size hint says that it has
+    /// no more items. Only for iterators that do nothing else when they end.
+    pub fn exact(iter: BoxIter<'a, T>) -> Self {
+        Self { iter, exact: true }
     }
 }
 
 impl<'a, T: 'a> Node<'a, T> for FromIter<'a, T> {
-    fn last(&self, _: bool) -> bool { self.0.size_hint().1 == Some(0) }
+    fn last(&self, _: bool) -> bool { self.exact && self.iter.size_hint().1 == Some(0) }
     fn resume(&mut self, input: Input<T>) -> Action<'a, T> {
         match input {
-            Input::Start => match self.0.next() {
+            Input::Start => match self.iter.next() {
                 Some(x) => Action::Yield(x),
                 None => Action::Done,
             },

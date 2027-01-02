@@ -11,6 +11,7 @@ use super::*;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use jaq_core::data;
 use jaq_core::{path::Opt, ValT as _};
 use jaq_std::ValT as _;
 
@@ -449,6 +450,22 @@ fn deep_delpaths() {
     });
 }
 
+/// The outputs of `code` on `null` with the additional filter `fun`.
+fn run_with(fun: jaq_core::native::Fun<data::JustLut<Val>>, code: &str) -> Vec<String> {
+    use jaq_core::{load, native, unwrap_valr, Compiler, Ctx, Vars};
+
+    // Natives that the prelude expects its host to provide.
+    let host = [("halt_error", 1), ("debug", 0)]
+        .map(|(name, arity)| native::run((name, native::v(arity), |_| unreachable!())));
+    let defs = jaq_core::defs().chain(jaq_std::defs()).chain(defs());
+    let funs = jaq_core::funs().chain(jaq_std::funs()).chain(funs()).chain(host).chain([fun]);
+    let arena = load::Arena::default();
+    let modules = load::Loader::new(defs).load(&arena, load::File { code, path: () }).unwrap();
+    let filter = Compiler::default().with_funs(funs).compile(modules).unwrap();
+    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
+    filter.id.run((ctx, Val::Null)).map(|x| alloc::format!("{}", unwrap_valr(x).unwrap())).collect()
+}
+
 /// Run `code` on `null` with a filter `seen` that yields its input and records
 /// the array there: its outputs, whether every recorded array had the same
 /// buffer, and how many of them were alive at the last `seen`.
@@ -458,7 +475,7 @@ fn trace_arrays(code: &str) -> (Vec<String>, bool, usize) {
     #[cfg(feature = "sync")]
     use alloc::sync::Weak;
     use core::cell::RefCell;
-    use jaq_core::{data, load, native, unwrap_valr, Compiler, Ctx, Vars};
+    use jaq_core::native;
 
     #[derive(Default)]
     struct Seen {
@@ -469,8 +486,7 @@ fn trace_arrays(code: &str) -> (Vec<String>, bool, usize) {
     std::thread_local! {
         static SEEN: RefCell<Seen> = RefCell::default();
     }
-    type Data = data::JustLut<Val>;
-    let seen = native::run::<Data>(("seen", native::v(0), |cv| {
+    let seen = native::run_exact(("seen", native::v(0), |cv| {
         let Val::Arr(a) = &cv.1 else { panic!("not an array: {}", cv.1) };
         SEEN.with_borrow_mut(|seen| {
             seen.buffers.push(a.as_ptr());
@@ -480,20 +496,58 @@ fn trace_arrays(code: &str) -> (Vec<String>, bool, usize) {
         box_once(Ok(cv.1))
     }));
     SEEN.take();
-    // Natives that the prelude expects its host to provide.
-    let host = [("halt_error", 1), ("debug", 0)]
-        .map(|(name, arity)| native::run::<Data>((name, native::v(arity), |_| unreachable!())));
-
-    let defs = jaq_core::defs().chain(jaq_std::defs()).chain(defs());
-    let funs = jaq_core::funs().chain(jaq_std::funs()).chain(funs()).chain(host).chain([seen]);
-    let arena = load::Arena::default();
-    let modules = load::Loader::new(defs).load(&arena, load::File { code, path: () }).unwrap();
-    let filter = Compiler::default().with_funs(funs).compile(modules).unwrap();
-    let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
-    let out = filter.id.run((ctx, Val::Null)).map(|x| alloc::format!("{}", unwrap_valr(x).unwrap())).collect();
+    let out = run_with(seen, code);
     let Seen { buffers, alive, .. } = SEEN.take();
     assert!(buffers.len() >= 3, "{code}");
     (out, buffers.windows(2).all(|w| w[0] == w[1]), alive)
+}
+
+#[test]
+fn only_exact_natives_are_dropped_before_their_end() {
+    use core::cell::Cell;
+    use jaq_core::native::{run, run_exact, v, Filter, Fun};
+    use jaq_core::RunPtr;
+
+    std::thread_local! {
+        static ENDS: Cell<usize> = const { Cell::new(0) };
+    }
+    /// Yields 1, says that it has no more items, and counts its end.
+    struct Probe(Option<Val>);
+    impl Iterator for Probe {
+        type Item = Val;
+        fn next(&mut self) -> Option<Val> {
+            let item = self.0.take();
+            if item.is_none() {
+                ENDS.set(ENDS.get() + 1);
+            }
+            item
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let n = usize::from(self.0.is_some());
+            (n, Some(n))
+        }
+    }
+
+    type Data = data::JustLut<Val>;
+    type ToFun = fn(Filter<RunPtr<Data>>) -> Fun<Data>;
+    let ends = |to_fun: ToFun, code: &str, expected: &str| {
+        ENDS.set(0);
+        let probe: Filter<RunPtr<Data>> =
+            ("probe", v(0), |_| Box::new(Probe(Some(Val::from(1usize))).map(Ok)));
+        assert_eq!(run_with(to_fun(probe), code), [expected], "{code}");
+        ENDS.get()
+    };
+    for (code, expected, polls) in [
+        ("[probe]", "[1]", 1),
+        ("[probe | .]", "[1]", 1),
+        ("[probe | (., .)]", "[1,1]", 1),
+        ("[foreach probe as $x (0; . + $x)]", "[1]", 1),
+        ("reduce probe as $x (0; . + $x)", "1", 1),
+        ("reduce (0, 1) as $i ([0]; .[0] += probe)", "[2]", 2),
+    ] {
+        assert_eq!(ends(run, code, expected), polls, "{code}");
+    }
+    assert_eq!(ends(run_exact, "reduce probe as $x (0; . + $x)", "1"), 0);
 }
 
 #[test]

@@ -685,7 +685,8 @@ def tonumber: tonumber_;
 	}
 
 	fn funs() -> impl Iterator<Item = native::Filter<jaq_core::Native<Kind>>> {
-		let run = native::run::<Kind>;
+		// `inputs` gives no exact size hint, so it is still read to its end.
+		let run = native::run_exact::<Kind>;
 		let inputs = input::funs::<Kind>().into_vec().into_iter().map(run);
 		natives()
 			.into_iter()
